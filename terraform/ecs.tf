@@ -170,42 +170,14 @@ resource "aws_iam_role_policy" "ecs_task_permissions" {
           "dynamodb:DeleteItem",
           "dynamodb:Query",
           "dynamodb:Scan",
-          "dynamodb:UpdateItem",
-          "dynamodb:BatchGetItem",
-          "dynamodb:BatchWriteItem"
+          "dynamodb:UpdateItem"
         ]
         Resource = [
-          aws_dynamodb_table.portfolio_cache.arn,
-          "arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/${var.project_name}-*"
+          aws_dynamodb_table.portfolio_data.arn
         ]
       }
     ]
   })
-
-  lifecycle {
-    prevent_destroy = true
-  }
-}
-
-# DynamoDB table used as HTTP response cache for API
-resource "aws_dynamodb_table" "portfolio_cache" {
-  name         = "${var.project_name}-portfolio-${var.environment}-cache"
-  billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "CacheKey"
-
-  attribute {
-    name = "CacheKey"
-    type = "S"
-  }
-
-  ttl {
-    attribute_name = "ExpiresAt"
-    enabled        = true
-  }
-
-  tags = {
-    Name = "${var.project_name}-portfolio-${var.environment}-cache"
-  }
 
   lifecycle {
     prevent_destroy = true
@@ -294,6 +266,10 @@ resource "aws_ecs_task_definition" "portfolio_api" {
       ]
 
       environment = [
+        {
+          name  = "PortfolioStorage__TableName"
+          value = aws_dynamodb_table.portfolio_data.name
+        },
         {
           name  = "ASPNETCORE_ENVIRONMENT"
           value = title(var.environment)

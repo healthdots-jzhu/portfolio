@@ -3,10 +3,11 @@ using Portfolio.Api.Models;
 
 namespace Portfolio.Api.Data;
 
-public class AppDbContext : DbContext
+public partial class AppDbContext : DbContext
 {
-    public AppDbContext(DbContextOptions<AppDbContext> options) : base(options)
+    public AppDbContext(DbContextOptions<AppDbContext> options, DynamoStore? store = null) : base(options)
     {
+        portfolioStore = store;
     }
 
     public DbSet<User> Users => Set<User>();

@@ -1,6 +1,6 @@
 ---
 name: portfolio-api
-description: 'Work on the ASP.NET Core backend API in APIs/Portfolio.Api. Use when changing controllers, services, EF Core models or migrations, auth, S3, DynamoDB cache, Cognito JWT handling, API routes, PATH_BASE behavior, or backend configuration and validation.'
+description: 'Work on the ASP.NET Core backend API in APIs/Portfolio.Api. Use when changing controllers, services, EF Core models or migrations, auth, S3, DynamoDB portfolio storage, Cognito JWT handling, API routes, PATH_BASE behavior, or backend configuration and validation.'
 argument-hint: 'Describe the backend API change, endpoint, service, or data flow to work on.'
 ---
 
@@ -13,7 +13,7 @@ Use this skill for backend work in `APIs/Portfolio.Api`.
 - Add or change API endpoints.
 - Modify controllers, services, middleware, models, DTOs, or EF Core behavior.
 - Change PostgreSQL persistence, migrations, or data contracts.
-- Update Cognito auth, claim handling, CORS, S3 integration, SSM usage, or DynamoDB cache behavior.
+- Update Cognito auth, claim handling, CORS, S3 integration, SSM usage, or DynamoDB portfolio storage behavior.
 - Investigate API issues that involve route shape, path base, environment configuration, or AWS service wiring.
 
 ## Repository Context

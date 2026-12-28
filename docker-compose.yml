@@ -105,9 +105,8 @@ services:
       Aws__S3__BucketName: portfolio-dev
       Aws__S3__ServiceUrl: http://minio:9000
       Aws__CloudFront__Domain: http://minio:9000
-      DynamoCache__Enabled: "true"
-      DynamoCache__ServiceUrl: http://dynamodb-local:8000
-      DynamoCache__Tables__LocalesCache__TableName: portfolio-dev-cache
+      PortfolioStorage__TableName: portfolio-dev-data
+      PortfolioStorage__ServiceUrl: http://dynamodb-local:8000
       Hashids__Salt: local-dev-salt
       GitHubModels__Enabled: "false"
       GitHubModels__MockResponses: "true"

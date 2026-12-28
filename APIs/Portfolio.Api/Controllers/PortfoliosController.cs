@@ -9,12 +9,9 @@ using Portfolio.Api.Services;
 using Portfolio.Api.Models.Dto;
 using Portfolio.Api.Utils;
 using System.Text.Json;
-using Npgsql;
-
+using Amazon.DynamoDBv2;
 
 namespace Portfolio.Api.Controllers;
-
-
 
 [ApiController]
 [ApiVersion("1.0")]
@@ -42,17 +39,12 @@ public class PortfoliosController : ControllerBase
     private readonly IGitHubModelsService _gitHubModelsService;
     private readonly ILocaleValidator _localeValidator;
     private readonly ILogger<PortfoliosController> _logger;
-    private readonly Portfolio.Api.Services.IDynamoCacheService _cacheService;
-    private const string DynamoCacheTableKey = "LocalesCache";
-    private readonly string? _resolvedDynamoCacheTableName;
     private const string PortfolioCachePrefix = "cache/portfolios";
     private const int S3CacheMaxAgeSeconds = 300;
     private const int S3CacheStaleWhileRevalidateSeconds = 3600;
     private const int S3CacheStaleIfErrorSeconds = 604800;
 
-    // Dynamo cache table name resolution delegated to IConfiguration extension
-
-    public PortfoliosController(AppDbContext context, ICurrentUserProvider currentUser, IConfiguration configuration, IS3Service s3Service, IShortIdGenerator shortIdGenerator, IGitHubModelsService gitHubModelsService, ILocaleValidator localeValidator, ILogger<PortfoliosController> logger, Portfolio.Api.Services.IDynamoCacheService cacheService)
+    public PortfoliosController(AppDbContext context, ICurrentUserProvider currentUser, IConfiguration configuration, IS3Service s3Service, IShortIdGenerator shortIdGenerator, IGitHubModelsService gitHubModelsService, ILocaleValidator localeValidator, ILogger<PortfoliosController> logger)
     {
         _context = context;
         _currentUser = currentUser;
@@ -62,11 +54,7 @@ public class PortfoliosController : ControllerBase
         _gitHubModelsService = gitHubModelsService;
         _localeValidator = localeValidator;
         _logger = logger;
-        _cacheService = cacheService;
-        _resolvedDynamoCacheTableName = _configuration.ResolveDynamoCacheTableName(DynamoCacheTableKey);
     }
-
-    // Cache behavior delegated to IDynamoCacheService
 
     [HttpPost("{personId}/assets")]
     [RequestSizeLimit(10_000_000)] // 10MB limit
@@ -78,9 +66,7 @@ public class PortfoliosController : ControllerBase
             return Unauthorized(new { error = "Authentication required" });
         }
 
-        var portfolio = await _context.Portfolios
-            .Where(p => p.PersonId == personId && p.IsActive)
-            .FirstOrDefaultAsync();
+        var portfolio = await _context.ActiveProfile(personId);
 
         if (portfolio == null)
         {
@@ -105,7 +91,7 @@ public class PortfoliosController : ControllerBase
         {
             return BadRequest(new { error = $"File size exceeds the maximum allowed size of {maxFileSize / (1024 * 1024)} MB." });
         }
-        int assetCount = await _context.PortfolioAssets.CountAsync(a => a.PortfolioId == portfolio.Id);
+        int assetCount = (await _context.AssetsFor(portfolio.Id)).Count;
         if (assetCount >= maxFiles)
         {
             return BadRequest(new { error = $"This portfolio already has the maximum allowed number of assets ({maxFiles}). Please delete an asset before uploading a new one." });
@@ -189,9 +175,6 @@ public class PortfoliosController : ControllerBase
         portfolio.UpdatedAt = DateTimeOffset.UtcNow;
         await _context.SaveChangesAsync();
 
-        // Enqueue cache invalidation based on DB-derived keys
-        _ = CacheInvalidationHelper.EnqueueInvalidateKeysForPortfolioAsync(_cacheService, _context, _resolvedDynamoCacheTableName, portfolio.PersonId, portfolio.Id, _logger);
-
         return Ok(new
         {
             asset.Id,
@@ -212,16 +195,14 @@ public class PortfoliosController : ControllerBase
             return Unauthorized(new { error = "Authentication required" });
         }
 
-        var portfolio = await _context.Portfolios
-            .Where(p => p.PersonId == personId && p.IsActive)
-            .FirstOrDefaultAsync();
+        var portfolio = await _context.ActiveProfile(personId);
 
         if (portfolio == null)
         {
             return NotFound(new { error = "Portfolio not found or access denied" });
         }
 
-        var asset = await _context.PortfolioAssets.FirstOrDefaultAsync(a => a.Id == assetId && a.PortfolioId == portfolio.Id);
+        var asset = (await _context.AssetsFor(portfolio.Id)).FirstOrDefault(a => a.Id == assetId);
         if (asset == null)
         {
             return NotFound(new { error = "Asset not found" });
@@ -241,9 +222,6 @@ public class PortfoliosController : ControllerBase
         _context.PortfolioAssets.Remove(asset);
         portfolio.UpdatedAt = DateTimeOffset.UtcNow;
         await _context.SaveChangesAsync();
-
-        // Enqueue cache invalidation based on DB-derived keys
-        _ = CacheInvalidationHelper.EnqueueInvalidateKeysForPortfolioAsync(_cacheService, _context, _resolvedDynamoCacheTableName, personId, portfolio.Id, _logger);
 
         return NoContent();
 
@@ -272,7 +250,9 @@ public class PortfoliosController : ControllerBase
         var current = ex;
         while (current != null)
         {
-            if (current is NpgsqlException || current is TimeoutException)
+            if (current is TimeoutException or HttpRequestException ||
+                current is AmazonDynamoDBException db && ((int)db.StatusCode >= 500 ||
+                    db.ErrorCode is "ProvisionedThroughputExceededException" or "ThrottlingException" or "RequestLimitExceeded"))
             {
                 return true;
             }
@@ -298,8 +278,7 @@ public class PortfoliosController : ControllerBase
             return Unauthorized(new { error = "Authentication required" });
         }
 
-        var portfolios = await _context.Portfolios
-            .Where(p => p.OwnerId == userId && p.IsActive)
+        var portfolios = (await _context.OwnedProfiles(userId))
             .Select(p => new
             {
                 p.Id,
@@ -312,7 +291,7 @@ public class PortfoliosController : ControllerBase
                 LocaleCount = p.Locales.Count,
                 AssetCount = p.Assets.Count
             })
-            .ToListAsync();
+            .ToList();
 
         return Ok(portfolios);
     }
@@ -330,10 +309,7 @@ public class PortfoliosController : ControllerBase
             return Unauthorized(new { error = "Authentication required" });
         }
 
-        var portfolio = await _context.Portfolios
-            .Include(p => p.Locales)
-            .Where(p => p.PersonId == personId && p.IsActive)
-            .FirstOrDefaultAsync();
+        var portfolio = await _context.ActiveProfile(personId, locales: true);
 
         if (portfolio == null)
         {
@@ -347,8 +323,7 @@ public class PortfoliosController : ControllerBase
             .OrderBy(l => l)
             .ToList();
 
-        var assets = await _context.PortfolioAssets
-            .Where(a => a.PortfolioId == portfolio.Id)
+        var assets = (await _context.AssetsFor(portfolio.Id))
             .OrderByDescending(a => a.CreatedAt)
             .Select(a => new {
                 a.Id,
@@ -358,7 +333,7 @@ public class PortfoliosController : ControllerBase
                 a.CreatedAt,
                 Url = _s3Service.GetCloudFrontUrl(a.AssetKey)
             })
-            .ToListAsync();
+            .ToList();
 
         return Ok(new
         {
@@ -380,21 +355,9 @@ public class PortfoliosController : ControllerBase
     [AllowAnonymous]
     public async Task<IActionResult> GetPortfolio(string personId)
     {
-        // Try cache first
-        var cacheKey = personId;
-        var cacheTable = _resolvedDynamoCacheTableName;
-        var cached = await _cacheService.GetAsync(cacheKey, cacheTable);
-        if (cached is not null)
-        {
-            return Content(cached, "application/json");
-        }
-
         try
         {
-            var portfolio = await _context.Portfolios
-                .Include(p => p.Locales)
-                .Where(p => p.PersonId == personId && p.IsActive)
-                .FirstOrDefaultAsync();
+            var portfolio = await _context.ActiveProfile(personId, locales: true);
 
             if (portfolio == null)
             {
@@ -418,20 +381,19 @@ public class PortfoliosController : ControllerBase
                 availableLanguages = availableLanguages
             };
 
-            // Serialize using camelCase property names for JS clients and store that
+            // Use the same JSON for the response and the S3 fallback.
             var json = System.Text.Json.JsonSerializer.Serialize(payload, new System.Text.Json.JsonSerializerOptions
             {
                 PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase
             });
 
-            _ = _cacheService.SetAsync(cacheKey, json, cacheTable); // fire-and-forget cache set
             _ = _s3Service.PutJsonObjectAsync(BuildPortfolioCacheKey(personId), json, GetPortfolioCacheControlHeader());
 
             return Content(json, "application/json");
         }
         catch (Exception ex) when (IsDatabaseUnavailableException(ex))
         {
-            _logger.LogError(ex, "RDS unavailable for portfolio {PersonId}; returning 503.", personId);
+            _logger.LogError(ex, "DynamoDB unavailable for portfolio {PersonId}; returning 503.", personId);
             return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "Portfolio is temporarily unavailable. Please come back later." });
         }
     }
@@ -443,20 +405,10 @@ public class PortfoliosController : ControllerBase
     [AllowAnonymous]
     public async Task<IActionResult> GetLocale(string personId, string language)
     {
-        var cacheKey = personId + "#" + language;
-        var cacheTable = _resolvedDynamoCacheTableName;
-        var cached = await _cacheService.GetAsync(cacheKey, cacheTable);
-        if (cached is not null)
-        {
-            return Content(cached, "application/json");
-        }
-
         try
         {
-            var locale = await _context.PortfolioLocales
-                .Include(l => l.Portfolio)
-                .Where(l => l.Portfolio.PersonId == personId && l.Portfolio.IsActive && l.Language == language)
-                .FirstOrDefaultAsync();
+            var profile = await _context.ActiveProfile(personId);
+            var locale = profile == null ? null : await _context.LocaleFor(profile.Id, language);
 
             if (locale == null)
             {
@@ -464,13 +416,12 @@ public class PortfoliosController : ControllerBase
             }
 
             var json = locale.ContentJson ?? "{}";
-            _ = _cacheService.SetAsync(cacheKey, json, cacheTable);
             _ = _s3Service.PutJsonObjectAsync(BuildLocaleCacheKey(personId, language), json, GetPortfolioCacheControlHeader());
             return Content(json, "application/json");
         }
         catch (Exception ex) when (IsDatabaseUnavailableException(ex))
         {
-            _logger.LogError(ex, "RDS unavailable for locale {PersonId}/{Language}; returning 503.", personId, language);
+            _logger.LogError(ex, "DynamoDB unavailable for locale {PersonId}/{Language}; returning 503.", personId, language);
             return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "Portfolio is temporarily unavailable. Please come back later." });
         }
     }
@@ -493,10 +444,8 @@ public class PortfoliosController : ControllerBase
         // Global `PortfolioOwnershipFilter` validates that the caller owns the portfolio by `personId`.
 
         // Locate the requested version and ensure it belongs to the portfolio referenced by personId
-        var version = await _context.PortfolioVersions
-            .Include(v => v.Portfolio)
-            .Where(v => v.Id == versionId && v.Portfolio.PersonId == personId && v.Portfolio.IsActive)
-            .FirstOrDefaultAsync();
+        var version = await _context.VersionById(versionId, profile: true);
+        if (version?.Portfolio is not { IsActive: true } || version.Portfolio.PersonId != personId) version = null;
 
         if (version == null)
         {
@@ -536,10 +485,8 @@ public class PortfoliosController : ControllerBase
             return Unauthorized(new { error = "Authentication required" });
         }
 
-        var portfolio = await _context.Portfolios
-            .Include(p => p.Locales)
-            .Where(p => p.PersonId == personId && p.OwnerId == userId && p.IsActive)
-            .FirstOrDefaultAsync();
+        var portfolio = await _context.ActiveProfile(personId, locales: true);
+        if (portfolio?.OwnerId != userId) portfolio = null;
 
         if (portfolio == null)
         {
@@ -590,9 +537,8 @@ public class PortfoliosController : ControllerBase
 
         if (!isLive)
         {
-            targetVersion = await _context.PortfolioVersions
-                .Where(v => v.Id == request.VersionId && v.PortfolioId == portfolio.Id)
-                .FirstOrDefaultAsync();
+            targetVersion = await _context.VersionById(request.VersionId!.Value);
+            if (targetVersion?.PortfolioId != portfolio.Id) targetVersion = null;
 
             if (targetVersion == null)
             {
@@ -713,10 +659,8 @@ public class PortfoliosController : ControllerBase
                 }
 
                 portfolio.UpdatedAt = DateTimeOffset.UtcNow;
-                await _context.SaveChangesAsync();
-
-                // Create new draft version snapshot
-                var newVersion = await CreateVersionSnapshot(portfolio.Id, userId, "AI-generated changes");
+                // Commit the locale updates and their draft together.
+                var newVersion = await CreateVersionSnapshot(portfolio, userId, "AI-generated changes");
                 
                 return Ok(new 
                 { 
@@ -757,7 +701,7 @@ public class PortfoliosController : ControllerBase
                 });
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not DbUpdateConcurrencyException)
         {
             _logger.LogError(ex, "AI generation failed");
             return StatusCode(502, new { error = "Model generation failed", detail = ex.Message });
@@ -839,27 +783,17 @@ public class PortfoliosController : ControllerBase
         return System.Text.Json.JsonSerializer.Serialize(rootElement, options);
     }
 
-    private async Task<PortfolioVersion> CreateVersionSnapshot(string portfolioId, Guid creatorId, string? description)
+    private async Task<PortfolioVersion> CreateVersionSnapshot(Portfolio.Api.Models.Portfolio portfolio, Guid creatorId, string? description)
     {
-        var portfolio = await _context.Portfolios
-            .Include(p => p.Locales)
-            .FirstOrDefaultAsync(p => p.Id == portfolioId);
+        var portfolioId = portfolio.Id;
+        var nextVersionNumber = await _context.LastNumber(portfolioId);
 
-        if (portfolio == null)
-        {
-            throw new InvalidOperationException("Portfolio not found");
-        }
-
-        var nextVersionNumber = await _context.PortfolioVersions
-            .Where(v => v.PortfolioId == portfolioId)
-            .MaxAsync(v => (int?)v.VersionNumber) ?? 0;
-
-        var snapshot = new Dictionary<string, string>();
+        var snapshot = new Dictionary<string, System.Text.Json.JsonElement>();
         foreach (var locale in portfolio.Locales)
         {
             if (!string.IsNullOrWhiteSpace(locale.ContentJson) && locale.ContentJson != "{}")
             {
-                snapshot[locale.Language] = locale.ContentJson;
+                snapshot[locale.Language] = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(locale.ContentJson);
             }
         }
 
@@ -894,9 +828,7 @@ public class PortfoliosController : ControllerBase
             return Unauthorized(new { error = "Authentication required" });
         }
 
-        var portfolio = await _context.Portfolios
-            .Where(p => p.PersonId == personId && p.IsActive)
-            .FirstOrDefaultAsync();
+        var portfolio = await _context.ActiveProfile(personId);
 
         if (portfolio == null)
         {
@@ -907,21 +839,6 @@ public class PortfoliosController : ControllerBase
         portfolio.UpdatedAt = DateTimeOffset.UtcNow;
 
         await _context.SaveChangesAsync();
-
-        // Invalidate cache for this personId (derive keys from Postgres)
-        try
-        {
-            var localeLanguages = await _context.PortfolioLocales
-                .Where(l => l.PortfolioId == portfolio.Id)
-                .Select(l => l.Language)
-                .ToListAsync();
-
-            _ = CacheInvalidationHelper.EnqueueInvalidateKeysForPortfolioAsync(_cacheService, _context, _resolvedDynamoCacheTableName, personId, portfolio.Id, _logger);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to enqueue cache invalidation for person {PersonId}", personId);
-        }
 
         return Ok(new { message = "Portfolio deactivated successfully" });
     }
@@ -940,13 +857,13 @@ public class PortfoliosController : ControllerBase
         var personId = request.PreferredPersonId ?? Guid.NewGuid().ToString("N")[..8];
 
         // Check if personId already exists
-        if (await _context.Portfolios.AnyAsync(p => p.PersonId == personId))
+        if (await _context.PersonExists(personId))
         {
             return BadRequest(new { error = "PersonId already exists" });
         }
 
         // Atomically fetch next sequence value from database to avoid races
-        var nextSequentialId = await GetNextSequentialIdAsync();
+        var nextSequentialId = await _context.Store.Next("portfolio");
         var shortId = _shortIdGenerator.Encode(nextSequentialId);
 
         var portfolio = new Portfolio.Api.Models.Portfolio
@@ -963,9 +880,6 @@ public class PortfoliosController : ControllerBase
         _context.Portfolios.Add(portfolio);
         await _context.SaveChangesAsync();
 
-        // Enqueue cache invalidation based on DB-derived keys
-        _ = CacheInvalidationHelper.EnqueueInvalidateKeysForPortfolioAsync(_cacheService, _context, _resolvedDynamoCacheTableName, portfolio.PersonId, portfolio.Id, _logger);
-
         return CreatedAtAction(nameof(GetPortfolio), new { personId = portfolio.PersonId }, new
         {
             Id = shortId,
@@ -974,30 +888,6 @@ public class PortfoliosController : ControllerBase
             portfolio.Subdomain,
             portfolio.IsActive
         });
-    }
-
-    // Fetch next sequence value from PostgreSQL for Portfolios.SequentialId to avoid race conditions.
-    private async Task<long> GetNextSequentialIdAsync()
-    {
-        var connection = _context.Database.GetDbConnection();
-        var shouldClose = connection.State != System.Data.ConnectionState.Open;
-
-        if (shouldClose)
-        {
-            await connection.OpenAsync();
-        }
-
-        await using var command = connection.CreateCommand();
-        command.CommandText = @"SELECT nextval(pg_get_serial_sequence('""Portfolios""', 'SequentialId'))";
-
-        var result = await command.ExecuteScalarAsync();
-
-        if (shouldClose)
-        {
-            await connection.CloseAsync();
-        }
-
-        return Convert.ToInt64(result);
     }
 
     /// <summary>
@@ -1012,9 +902,7 @@ public class PortfoliosController : ControllerBase
             return Unauthorized(new { error = "Authentication required" });
         }
 
-        var portfolio = await _context.Portfolios
-            .Where(p => p.PersonId == personId && p.IsActive)
-            .FirstOrDefaultAsync();
+        var portfolio = await _context.ActiveProfile(personId);
 
         if (portfolio == null)
         {
@@ -1028,9 +916,6 @@ public class PortfoliosController : ControllerBase
         portfolio.UpdatedAt = DateTimeOffset.UtcNow;
 
         await _context.SaveChangesAsync();
-
-            // Enqueue cache invalidation using centralized helper (DB-derived keys)
-            _ = CacheInvalidationHelper.EnqueueInvalidateKeysForPortfolioAsync(_cacheService, _context, _resolvedDynamoCacheTableName, personId, portfolio.Id, _logger);
 
         return Ok(new
         {
@@ -1055,19 +940,14 @@ public class PortfoliosController : ControllerBase
             return Unauthorized(new { error = "Authentication required" });
         }
 
-        var portfolio = await _context.Portfolios
-            .Include(p => p.Locales)
-            .Where(p => p.PersonId == personId && p.IsActive)
-            .FirstOrDefaultAsync();
+        var portfolio = await _context.ActiveProfile(personId, locales: true);
 
         if (portfolio == null)
         {
             return NotFound(new { error = "Portfolio not found or access denied" });
         }
 
-        var locale = await _context.PortfolioLocales
-            .Where(l => l.PortfolioId == portfolio.Id && l.Language == language)
-            .FirstOrDefaultAsync();
+        var locale = await _context.LocaleFor(portfolio.Id, language);
 
         // If content is blank/empty, remove the locale
         if (string.IsNullOrWhiteSpace(request.ContentJson) || request.ContentJson == "{}")
@@ -1077,8 +957,6 @@ public class PortfoliosController : ControllerBase
                 _context.PortfolioLocales.Remove(locale);
                 portfolio.UpdatedAt = DateTimeOffset.UtcNow;
                 await _context.SaveChangesAsync();
-                // Enqueue cache invalidation (include the removed locale key explicitly)
-                _ = CacheInvalidationHelper.EnqueueInvalidateKeysForPortfolioAsync(_cacheService, _context, _resolvedDynamoCacheTableName, personId, portfolio.Id, _logger, new[] { $"{personId}#{language}" });
                 return Ok(new { message = "Locale removed successfully", language });
             }
             return Ok(new { message = "Locale already empty", language });
@@ -1103,11 +981,7 @@ public class PortfoliosController : ControllerBase
 
         portfolio.UpdatedAt = DateTimeOffset.UtcNow;
 
-
         await _context.SaveChangesAsync();
-
-        // Enqueue cache invalidation using centralized helper (DB-derived keys)
-        _ = CacheInvalidationHelper.EnqueueInvalidateKeysForPortfolioAsync(_cacheService, _context, _resolvedDynamoCacheTableName, personId, portfolio.Id, _logger);
 
         return Ok(new { message = "Locale updated successfully", language, updatedAt = locale.UpdatedAt });
     }

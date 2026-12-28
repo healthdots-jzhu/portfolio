@@ -1,7 +1,5 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Configuration;
-using Portfolio.Api.Utils;
 using Portfolio.Api.Data;
 using Portfolio.Api.Models;
 using Portfolio.Api.Models.Dto;
@@ -27,27 +25,17 @@ public class VersionService : IVersionService
 {
     private readonly AppDbContext _context;
     private readonly ILogger<VersionService> _logger;
-    private readonly IConfiguration _configuration;
-    private readonly IDynamoCacheService _cacheService;
-    private readonly string? _resolvedDynamoCacheTableName;
 
-    public VersionService(AppDbContext context, ILogger<VersionService> logger, IConfiguration configuration, IDynamoCacheService cacheService)
+    public VersionService(AppDbContext context, ILogger<VersionService> logger)
     {
         _context = context;
         _logger = logger;
-        _configuration = configuration;
-        _cacheService = cacheService;
-        _resolvedDynamoCacheTableName = _configuration.ResolveDynamoCacheTableName("LocalesCache");
     }
-
-    // Dynamo cache table name resolution is handled via IConfiguration extension
 
     public async Task<PortfolioVersion> CreateVersionAsync(string portfolioId, Guid userId, CreateVersionRequest request)
     {
         // Get current locale content
-        var locales = await _context.PortfolioLocales
-            .Where(l => l.PortfolioId == portfolioId)
-            .ToListAsync();
+        var locales = await _context.LocalesFor(portfolioId);
 
         // Create snapshot - preserve field order by building JSON manually from raw strings
         var snapshotParts = new List<string>();
@@ -66,10 +54,8 @@ public class VersionService : IVersionService
         {
             try
             {
-                // Get next version number within transaction scope
-                var maxVersion = await _context.PortfolioVersions
-                    .Where(v => v.PortfolioId == portfolioId)
-                    .MaxAsync(v => (int?)v.VersionNumber) ?? 0;
+                // Retry if another writer claims the same version number.
+                var maxVersion = await _context.LastNumber(portfolioId);
 
                 var version = new PortfolioVersion
                 {
@@ -88,7 +74,7 @@ public class VersionService : IVersionService
 
                 return version;
             }
-            catch (DbUpdateException ex) when (attempt < maxRetries - 1 && IsUniqueConstraintViolation(ex))
+            catch (DbUpdateConcurrencyException ex) when (attempt < maxRetries - 1)
             {
                 // Unique constraint violation - retry with new version number
                 _logger.LogWarning(ex, "Version number conflict for portfolio {PortfolioId}, attempt {Attempt}", 
@@ -107,16 +93,12 @@ public class VersionService : IVersionService
 
     public async Task<PortfolioVersion?> GetVersionAsync(int versionId)
     {
-        return await _context.PortfolioVersions
-            .Include(v => v.Creator)
-            .FirstOrDefaultAsync(v => v.Id == versionId && !v.IsDeleted);
+        return await _context.VersionById(versionId, creator: true);
     }
 
     public async Task<List<VersionSummary>> GetVersionHistoryAsync(string portfolioId)
     {
-        return await _context.PortfolioVersions
-            .Where(v => v.PortfolioId == portfolioId && !v.IsDeleted)
-            .Include(v => v.Creator)
+        return (await _context.VersionsFor(portfolioId, creators: true))
             .OrderByDescending(v => v.VersionNumber)
             .Select(v => new VersionSummary
             {
@@ -130,36 +112,28 @@ public class VersionService : IVersionService
                 IsCurrentPublished = v.IsCurrentPublished,
                 CreatorName = v.Creator == null ? "Unknown" : (v.Creator.Email ?? "Unknown")
             })
-            .ToListAsync();
+            .ToList();
     }
 
     public async Task<PortfolioVersion?> GetCurrentPublishedVersionAsync(string portfolioId)
     {
-        return await _context.PortfolioVersions
-            .Where(v => v.PortfolioId == portfolioId && v.IsCurrentPublished && !v.IsDeleted)
-            .FirstOrDefaultAsync();
+        return (await _context.VersionsFor(portfolioId)).FirstOrDefault(v => v.IsCurrentPublished);
     }
 
     public async Task<PortfolioVersion?> PublishVersionAsync(int versionId, Guid userId)
     {
-        var version = await _context.PortfolioVersions
-            .Include(v => v.Portfolio)
-            .FirstOrDefaultAsync(v => v.Id == versionId && !v.IsDeleted);
+        var version = await _context.VersionById(versionId, profile: true);
 
         if (version == null)
         {
             return null;
         }
 
-        // Begin transaction to ensure atomicity
-        await using var transaction = await _context.Database.BeginTransactionAsync();
 
         try
         {
             // Unmark current published version
-            var currentPublished = await _context.PortfolioVersions
-                .Where(v => v.PortfolioId == version.PortfolioId && v.IsCurrentPublished && !v.IsDeleted)
-                .FirstOrDefaultAsync();
+            var currentPublished = (await _context.VersionsFor(version.PortfolioId)).FirstOrDefault(v => v.IsCurrentPublished);
 
             if (currentPublished != null)
             {
@@ -182,8 +156,7 @@ public class VersionService : IVersionService
                     var language = kvp.Key;
                     var content = kvp.Value.GetRawText();
 
-                    var locale = await _context.PortfolioLocales
-                        .FirstOrDefaultAsync(l => l.PortfolioId == version.PortfolioId && l.Language == language);
+                    var locale = await _context.LocaleFor(version.PortfolioId, language);
 
                     if (locale != null)
                     {
@@ -210,43 +183,19 @@ public class VersionService : IVersionService
             version.Portfolio.UpdatedAt = DateTimeOffset.UtcNow;
 
             await _context.SaveChangesAsync();
-            await transaction.CommitAsync();
-
-            // Invalidate server-side cache so public GetLocale returns the newly published content
-            try
-            {
-                var personId = version.Portfolio?.PersonId;
-                if (!string.IsNullOrWhiteSpace(personId) && !string.IsNullOrWhiteSpace(_resolvedDynamoCacheTableName))
-                {
-                    var languages = await _context.PortfolioLocales
-                        .Where(l => l.PortfolioId == version.PortfolioId)
-                        .Select(l => l.Language)
-                        .ToListAsync();
-
-                    var keys = new List<string> { personId };
-                    keys.AddRange(languages.Where(l => !string.IsNullOrWhiteSpace(l)).Select(l => $"{personId}#{l}"));
-                    await _cacheService.InvalidateKeysAsync(keys, _resolvedDynamoCacheTableName);
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed to invalidate cache after publishing version {VersionId}", version.Id);
-            }
 
             return version;
         }
         catch (Exception)
         {
             _logger.LogError("Error publishing version {VersionId}", versionId);
-            await transaction.RollbackAsync();
             throw;
         }
     }
 
     public async Task<PortfolioVersion?> StageVersionAsync(int versionId)
     {
-        var version = await _context.PortfolioVersions
-            .FirstOrDefaultAsync(v => v.Id == versionId && !v.IsDeleted);
+        var version = await _context.VersionById(versionId);
 
         if (version == null || version.Status == VersionStatus.Published)
         {
@@ -261,8 +210,7 @@ public class VersionService : IVersionService
 
     public async Task<bool> UnstageVersionAsync(int versionId)
     {
-        var version = await _context.PortfolioVersions
-            .FirstOrDefaultAsync(v => v.Id == versionId && !v.IsDeleted);
+        var version = await _context.VersionById(versionId);
 
         if (version == null || version.Status != VersionStatus.Staged)
         {
@@ -277,17 +225,15 @@ public class VersionService : IVersionService
 
     public async Task<List<PortfolioVersion>> GetStagedVersionsAsync(string portfolioId)
     {
-        return await _context.PortfolioVersions
-            .Where(v => v.PortfolioId == portfolioId && v.Status == VersionStatus.Staged && !v.IsDeleted)
-            .Include(v => v.Creator)
+        return (await _context.VersionsFor(portfolioId, creators: true))
+            .Where(v => v.Status == VersionStatus.Staged)
             .OrderByDescending(v => v.VersionNumber)
-            .ToListAsync();
+            .ToList();
     }
 
     public async Task<bool> SoftDeleteVersionAsync(int versionId)
     {
-        var version = await _context.PortfolioVersions
-            .FirstOrDefaultAsync(v => v.Id == versionId && !v.IsDeleted);
+        var version = await _context.VersionById(versionId);
 
         if (version == null || version.Status == VersionStatus.Published || version.IsCurrentPublished)
         {
@@ -304,8 +250,7 @@ public class VersionService : IVersionService
     public async Task<PortfolioVersion?> CopyVersionAsync(int versionId, Guid userId)
     {
         // Get the source version
-        var sourceVersion = await _context.PortfolioVersions
-            .FirstOrDefaultAsync(v => v.Id == versionId && !v.IsDeleted);
+        var sourceVersion = await _context.VersionById(versionId);
 
         if (sourceVersion == null)
         {
@@ -313,8 +258,7 @@ public class VersionService : IVersionService
         }
 
         // Get portfolio info to create the new version
-        var portfolio = await _context.Portfolios
-            .FirstOrDefaultAsync(p => p.Id == sourceVersion.PortfolioId);
+        var portfolio = await _context.ById(sourceVersion.PortfolioId);
 
         if (portfolio == null)
         {
@@ -329,19 +273,10 @@ public class VersionService : IVersionService
         const int maxRetries = 3;
         for (int attempt = 0; attempt < maxRetries; attempt++)
         {
-            // Use a transaction and lock the portfolio row to serialize version-number
-            // assignment for this portfolio. This prevents two concurrent requests
-            // from reading the same max VersionNumber.
-            await using var transaction = await _context.Database.BeginTransactionAsync();
             try
             {
-                // Lock portfolio row FOR UPDATE
-                await _context.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"Portfolios\" WHERE \"Id\" = {sourceVersion.PortfolioId} FOR UPDATE");
-
-                // Re-read max version number while holding the lock
-                var maxVersionNumber = await _context.PortfolioVersions
-                    .Where(v => v.PortfolioId == sourceVersion.PortfolioId)
-                    .MaxAsync(v => (int?)v.VersionNumber) ?? 0;
+                // The conditional version insert detects concurrent allocations.
+                var maxVersionNumber = await _context.LastNumber(sourceVersion.PortfolioId);
 
                 // Create the new version
                 var newVersion = new PortfolioVersion
@@ -360,7 +295,6 @@ public class VersionService : IVersionService
                 };
 
                 _context.PortfolioVersions.Add(newVersion);
-                await _context.SaveChangesAsync();
 
                 // Also update live content with the snapshot
                 var localeData = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(snapshotJson) ?? new();
@@ -368,8 +302,7 @@ public class VersionService : IVersionService
                 {
                     var language = kvp.Key;
                     var contentJson = kvp.Value.GetRawText();
-                    var locale = await _context.PortfolioLocales
-                        .FirstOrDefaultAsync(l => l.PortfolioId == sourceVersion.PortfolioId && l.Language == language);
+                    var locale = await _context.LocaleFor(sourceVersion.PortfolioId, language);
 
                     if (locale != null)
                     {
@@ -387,46 +320,17 @@ public class VersionService : IVersionService
                 }
                 await _context.SaveChangesAsync();
 
-                await transaction.CommitAsync();
-
-                // Invalidate server-side cache for this portfolio so public GetLocale returns updated content
-                try
-                {
-                    var personId = portfolio?.PersonId;
-                    if (!string.IsNullOrWhiteSpace(personId) && !string.IsNullOrWhiteSpace(_resolvedDynamoCacheTableName))
-                    {
-                        var languages = await _context.PortfolioLocales
-                            .Where(l => l.PortfolioId == sourceVersion.PortfolioId)
-                            .Select(l => l.Language)
-                            .ToListAsync();
-
-                        var keys = new List<string> { personId };
-                        keys.AddRange(languages.Where(l => !string.IsNullOrWhiteSpace(l)).Select(l => $"{personId}#{l}"));
-                        await _cacheService.InvalidateKeysAsync(keys, _resolvedDynamoCacheTableName);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to invalidate cache after copying version {VersionId}", versionId);
-                }
-
                 return newVersion;
             }
-            catch (DbUpdateException ex) when (attempt < maxRetries - 1 && IsUniqueConstraintViolation(ex))
+            catch (DbUpdateConcurrencyException ex) when (attempt < maxRetries - 1)
             {
                 _logger.LogWarning(ex, "Version number conflict when copying version {VersionId} for portfolio {PortfolioId}, attempt {Attempt}",
                     versionId, sourceVersion.PortfolioId, attempt + 1);
 
                 // Rollback, clear tracked entities and retry
-                await transaction.RollbackAsync();
                 _context.ChangeTracker.Clear();
                 await Task.Delay(TimeSpan.FromMilliseconds(50 * (attempt + 1)));
                 continue;
-            }
-            catch (Exception)
-            {
-                await transaction.RollbackAsync();
-                throw;
             }
         }
 
@@ -435,8 +339,7 @@ public class VersionService : IVersionService
 
     public async Task<bool> UpdateVersionLocaleAsync(int versionId, string language, string contentJson)
     {
-        var version = await _context.PortfolioVersions
-            .FirstOrDefaultAsync(v => v.Id == versionId && !v.IsDeleted);
+        var version = await _context.VersionById(versionId);
 
         if (version == null || version.Status == VersionStatus.Published)
         {
@@ -479,18 +382,4 @@ public class VersionService : IVersionService
         return true;
     }
 
-    /// <summary>
-    /// Checks if a DbUpdateException is caused by a unique constraint violation
-    /// </summary>
-    private static bool IsUniqueConstraintViolation(DbUpdateException ex)
-    {
-        // Check for PostgreSQL unique constraint violation error code
-        // PostgreSQL error code 23505 = unique_violation
-        if (ex.InnerException is Npgsql.PostgresException pgException)
-        {
-            return pgException.SqlState == "23505";
-        }
-        
-        return false;
-    }
 }

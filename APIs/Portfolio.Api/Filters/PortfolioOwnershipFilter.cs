@@ -53,7 +53,10 @@ namespace Portfolio.Api.Filters
                 var portfolioId = rawPortfolio.ToString();
                 if (!string.IsNullOrWhiteSpace(portfolioId))
                 {
-                    var owns = await _context.Portfolios.AnyAsync(p => p.Id == portfolioId && p.OwnerId == userId && p.IsActive);
+                    var owns = await _context.ById(portfolioId) is { IsActive: true } profile && profile.OwnerId == userId;
+                    if (owns && context.RouteData.Values.TryGetValue("versionId", out var rawVersion)
+                        && int.TryParse(rawVersion?.ToString(), out var versionId))
+                        owns = (await _context.VersionById(versionId))?.PortfolioId == portfolioId;
                     if (!owns)
                     {
                         context.Result = new NotFoundObjectResult(new { error = "Portfolio not found or access denied" });
@@ -66,7 +69,7 @@ namespace Portfolio.Api.Filters
                 var personId = rawPerson.ToString();
                 if (!string.IsNullOrWhiteSpace(personId))
                 {
-                    var owns = await _context.Portfolios.AnyAsync(p => p.PersonId == personId && p.OwnerId == userId && p.IsActive);
+                    var owns = (await _context.ActiveProfile(personId))?.OwnerId == userId;
                     if (!owns)
                     {
                         context.Result = new NotFoundObjectResult(new { error = "Portfolio not found or access denied" });

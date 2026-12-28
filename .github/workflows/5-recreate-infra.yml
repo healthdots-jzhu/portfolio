@@ -255,7 +255,7 @@ jobs:
           echo "  - Route53 record for API subdomain"
           echo "  - ALB Security Group"
           echo "  - ECS Tasks Security Group + SG rules"
-          echo "  - DynamoDB cache table"
+          echo "  - DynamoDB portfolio data table"
           echo "  - Auto Scaling target + policy"
           echo "  - EC2 bastion instance"
           echo "  - Lambda scheduler + EventBridge rules"

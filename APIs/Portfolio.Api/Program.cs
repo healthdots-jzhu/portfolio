@@ -144,32 +144,44 @@ var ssmClient = awsCredentials is not null
 
 builder.Services.AddSingleton<Amazon.S3.IAmazonS3>(s3Client);
 builder.Services.AddSingleton<IAmazonSimpleSystemsManagement>(ssmClient);
-var dynamoServiceUrl = builder.Configuration["DynamoCache:ServiceUrl"];
-var dynamoEnabled = builder.Configuration.GetValue<bool>("DynamoCache:Enabled", true);
+var dynamoServiceUrl = builder.Configuration["PortfolioStorage:ServiceUrl"];
+var dataTable = builder.Configuration["PortfolioStorage:TableName"];
+if (string.IsNullOrWhiteSpace(dataTable))
+    throw new InvalidOperationException("Set PortfolioStorage:TableName for this environment.");
 
-if (dynamoEnabled)
+var dynamoConfig = new Amazon.DynamoDBv2.AmazonDynamoDBConfig();
+
+if (!string.IsNullOrWhiteSpace(dynamoServiceUrl))
 {
-    var dynamoConfig = new Amazon.DynamoDBv2.AmazonDynamoDBConfig();
-    
-    if (!string.IsNullOrWhiteSpace(dynamoServiceUrl))
-    {
-        // Use custom DynamoDB endpoint (e.g., dynamodb-local for local development)
-        dynamoConfig.ServiceURL = dynamoServiceUrl;
-    }
-    else if (awsRegion is not null)
-    {
-        // Use AWS region endpoint
-        dynamoConfig.RegionEndpoint = awsRegion;
-    }
-
-    var dynamoClient = awsCredentials is not null
-        ? new Amazon.DynamoDBv2.AmazonDynamoDBClient(awsCredentials, dynamoConfig)
-        : new Amazon.DynamoDBv2.AmazonDynamoDBClient(dynamoConfig);
-
-    builder.Services.AddSingleton<Amazon.DynamoDBv2.IAmazonDynamoDB>(dynamoClient);
-    // Register DynamoDB cache service
-    builder.Services.AddSingleton<Portfolio.Api.Services.IDynamoCacheService, Portfolio.Api.Services.DynamoCacheService>();
+    // Use custom DynamoDB endpoint (e.g., dynamodb-local for local development)
+    dynamoConfig.ServiceURL = dynamoServiceUrl;
 }
+else if (awsRegion is not null)
+{
+    // Use AWS region endpoint
+    dynamoConfig.RegionEndpoint = awsRegion;
+}
+
+var dynamoClient = awsCredentials is not null
+    ? new Amazon.DynamoDBv2.AmazonDynamoDBClient(awsCredentials, dynamoConfig)
+    : new Amazon.DynamoDBv2.AmazonDynamoDBClient(dynamoConfig);
+
+builder.Services.AddSingleton<Amazon.DynamoDBv2.IAmazonDynamoDB>(dynamoClient);
+
+// Offline commands never start the HTTP server.
+var import = args.Contains("--migrate-portfolios") || args.Contains("--PortfolioStorage:Mode=Migrate");
+var verify = args.Contains("--verify-portfolios") || args.Contains("--PortfolioStorage:Mode=Verify");
+if (import && verify) throw new InvalidOperationException("Run migration and verification separately.");
+if (import || verify)
+{
+    await using var source = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+        .UseNpgsql(connectionString).Options);
+    await PortfolioMigration.Run(source, dynamoClient, dataTable, import);
+    return;
+}
+
+await new DynamoStore(dynamoClient, dataTable).RequireReadyAsync();
+builder.Services.AddScoped(_ => new DynamoStore(dynamoClient, dataTable));
 builder.Services.AddScoped<Portfolio.Api.Services.IS3Service, Portfolio.Api.Services.S3Service>();
 // Memory cache and token provider for GitHub Models API token caching
 builder.Services.AddMemoryCache();
@@ -361,6 +373,12 @@ app.Use(async (context, next) =>
     }
     catch (Exception ex)
     {
+        if (ex is DbUpdateConcurrencyException && !context.Response.HasStarted)
+        {
+            context.Response.StatusCode = StatusCodes.Status409Conflict;
+            await context.Response.WriteAsJsonAsync(new { error = "Data changed or key already exists. Refresh and retry." });
+            return;
+        }
         var isDbUnavailable = IsDatabaseUnavailableException(ex);
         if (isDbUnavailable)
         {

@@ -25,18 +25,20 @@ namespace Portfolio.Api.UnitTests
     public class PortfolioOwnershipFilterTests : IDisposable
     {
         private readonly AppDbContext _db;
+        private readonly DynamoStorageTests.TestTable _client = new();
 
         public PortfolioOwnershipFilterTests()
         {
             var opts = new DbContextOptionsBuilder<AppDbContext>()
                 .UseInMemoryDatabase("testdb-" + Guid.NewGuid())
                 .Options;
-            _db = new AppDbContext(opts);
+            _db = new AppDbContext(opts, new DynamoStore(_client, "data"));
         }
 
         public void Dispose()
         {
-            _db?.Dispose();
+            _db.Dispose();
+            _client.Dispose();
         }
 
         private ActionExecutingContext MakeContext(string routeKey, string routeValue)
@@ -63,7 +65,26 @@ namespace Portfolio.Api.UnitTests
             var executed = false;
             await filter.OnActionExecutionAsync(ctx, () => { executed = true; return Task.FromResult<ActionExecutedContext?>(null); });
 
+            Assert.True(executed);
             Assert.False(ctx.Result is Microsoft.AspNetCore.Mvc.NotFoundObjectResult);
+        }
+
+        [Fact]
+        public async Task Owner_CannotModifyAnotherPortfoliosVersion()
+        {
+            var owner = Guid.NewGuid();
+            _db.Portfolios.Add(new Models.Portfolio { Id = "p1", PersonId = "alice", OwnerId = owner });
+            using var source = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+                .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+            await PortfolioMigration.Run(source, _client, "data", true);
+            var version = new Models.PortfolioVersion { PortfolioId = "p2", VersionNumber = 1 };
+            _db.PortfolioVersions.Add(version);
+            await _db.SaveChangesAsync();
+            var filter = new PortfolioOwnershipFilter(_db, new TestCurrentUserProvider(owner));
+            var ctx = MakeContext("portfolioId", "p1");
+            ctx.RouteData.Values["versionId"] = version.Id.ToString();
+            await filter.OnActionExecutionAsync(ctx, () => throw new InvalidOperationException());
+            Assert.IsType<Microsoft.AspNetCore.Mvc.NotFoundObjectResult>(ctx.Result);
         }
 
         [Fact]

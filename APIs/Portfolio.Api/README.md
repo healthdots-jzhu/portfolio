@@ -1,11 +1,11 @@
 # Portfolio API - .NET 10 Backend
 
-A .NET 10 Web API for managing portfolio owner accounts, content, and assets using AWS Cognito authentication and PostgreSQL storage.
+A .NET 10 Web API for managing portfolio owner accounts, content, and assets using AWS Cognito authentication and DynamoDB portfolio storage.
 
 ## Features
 - AWS Cognito Authentication
 - Owner-scoped portfolios
-- JSONB locale storage in PostgreSQL
+- DynamoDB storage for portfolios, locales, versions and asset metadata
 - S3 asset management with CloudFront URLs
 - Soft delete for portfolios
 - EF Core migrations
@@ -27,7 +27,8 @@ dotnet run
 Terraform provisions:
 - ALB with HTTPS listener
 - ECS Fargate service for the API
-- RDS PostgreSQL
+- RDS PostgreSQL for users
+- DynamoDB for portfolio data
 
 ALB uses path-based routing: `/portfolio-{environment}/*` (see `terraform/ecs.tf`).
 
@@ -44,27 +45,9 @@ ALB uses path-based routing: `/portfolio-{environment}/*` (see `terraform/ecs.tf
 - S3 assets are private; served via CloudFront
 - Requests restricted by owner claims
 
-## DynamoDB HTTP Response Cache
+## DynamoDB portfolio storage
 
-This API optionally uses a DynamoDB table as a simple HTTP response cache for portfolio responses and locales.
-
-- Table name pattern: `{project}-{environment}-cache` (e.g. `portfolio-Beta-cache`).
-- TTL is enabled on attribute `ExpiresAt` and items are set with a 24 hour expiry from write time.
-- The API reads the table name from configuration key `DynamoCache:TableName` (see `APIs/Portfolio.Api/appsettings.Beta.json`).
-
-Terraform:
-- The DynamoDB resource is declared in `terraform/ecs.tf` as `aws_dynamodb_table.portfolio_cache`.
-- The table is created with `PAY_PER_REQUEST` billing and `CacheKey` as the hash key.
-
-IAM:
-- ECS task role is granted `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:DeleteItem`, `dynamodb:Query`, `dynamodb:Scan`, `dynamodb:UpdateItem`, `dynamodb:BatchGetItem`, and `dynamodb:BatchWriteItem` against the table.
-
-App behavior:
-- The API will attempt to use the table when `DynamoCache:TableName` is configured and a DynamoDB client is available via DI.
-- Cache keys:
-	- Portfolio: `personId` (e.g. `alice123`)
-	- Locale: `personId#language` (e.g. `alice123#en`)
-
-Notes:
-- Invalidate cache on portfolio create/update/delete, locale update/delete, and asset uploads/deletes.
-- Ensure the environment-level appsettings (`appsettings.{Environment}.json`) includes the correct `DynamoCache:TableName` when deploying.
+The API reads public profiles and locales from the data table configured by
+`PortfolioStorage:TableName`. Set `PortfolioStorage:ServiceUrl` only for a local
+endpoint. S3 and CloudFront still provide public JSON fallback and asset delivery.
+See [DynamoDB setup and migration](DYNAMODB.md) before first startup.

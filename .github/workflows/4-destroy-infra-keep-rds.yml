@@ -218,7 +218,7 @@ jobs:
           echo "  - RDS/EC2/VPC endpoint security groups"
           echo "  - Route53 API DNS record"
           echo "  - EC2 bastion instance and scheduler resources"
-          echo "  - ECR, ECS IAM roles, DynamoDB cache, Lambda scheduler"
+          echo "  - ECR, ECS IAM roles, DynamoDB portfolio data, Lambda scheduler"
           echo "  - ALB logs S3 bucket"
           echo ""
           echo "State snapshot saved to:"

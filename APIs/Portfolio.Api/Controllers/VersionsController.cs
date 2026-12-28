@@ -130,7 +130,7 @@ public class VersionsController : ControllerBase
                     version.CreatedAt
                 });
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not Microsoft.EntityFrameworkCore.DbUpdateConcurrencyException)
         {
             _logger.LogError(ex, "Error creating version for portfolio {PortfolioId}", portfolioId);
             return StatusCode(500, new { error = "Failed to create version" });
@@ -161,7 +161,7 @@ public class VersionsController : ControllerBase
 
             return Ok(new { message = "Version locale updated successfully" });
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not Microsoft.EntityFrameworkCore.DbUpdateConcurrencyException)
         {
             _logger.LogError(ex, "Error updating version locale for version {VersionId}", versionId);
             return StatusCode(500, new { error = "Failed to update version locale" });
@@ -203,7 +203,7 @@ public class VersionsController : ControllerBase
                 version.PublishedAt
             });
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not Microsoft.EntityFrameworkCore.DbUpdateConcurrencyException)
         {
             _logger.LogError(ex, "Error publishing version {VersionId}", versionId);
             return StatusCode(500, new { error = "Failed to publish version" });
@@ -356,7 +356,7 @@ public class VersionsController : ControllerBase
                 newVersion.Status
             });
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not Microsoft.EntityFrameworkCore.DbUpdateConcurrencyException)
         {
             _logger.LogError(ex, "Error copying version {VersionId}", versionId);
             return StatusCode(500, new { error = "Failed to copy version" });

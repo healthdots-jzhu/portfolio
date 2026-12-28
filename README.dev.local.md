@@ -84,7 +84,7 @@ docker-compose up --build
 **What runs:**
 - PostgreSQL (database)
 - MinIO (S3 alternative)
-- DynamoDB Local (cache)
+- DynamoDB Local (portfolio data)
 - Portfolio API (.NET)
 - Portfolio Frontend (React)
 
@@ -168,7 +168,8 @@ $env:ConnectionStrings__Postgres = "Host=localhost;Port=5432;Database=portfoliod
 $env:Aws__S3__ServiceUrl = "http://localhost:9000"
 
 # DynamoDB
-$env:DynamoCache__ServiceUrl = "http://localhost:8000"
+$env:PortfolioStorage__TableName = "portfolio-dev-data"
+$env:PortfolioStorage__ServiceUrl = "http://localhost:8000"
 
 # Authentication (disable for local dev)
 $env:Auth__JwtValidation = "false"

@@ -26,7 +26,7 @@ This plan transforms the portfolio platform to support **three operational modes
 | **Cognito** | User authentication | Keep AWS (requires internet) | ⚠️ Constraint |
 | **RDS PostgreSQL** | Application database | Local PostgreSQL container | 🟢 Easy |
 | **S3** | File storage | MinIO container | 🟢 Easy |
-| **DynamoDB** | Response cache | dynamodb-local container | 🟢 Easy |
+| **DynamoDB** | Portfolio storage | dynamodb-local container | 🟢 Easy |
 | **CloudFront** | CDN for assets | Direct S3/MinIO access | 🟢 Easy |
 | **Secrets Manager** | Secret storage | Environment variables | 🟢 Easy |
 | **SSM Parameter Store** | Config storage | appsettings.json | 🟢 Easy |
@@ -84,15 +84,9 @@ This plan transforms the portfolio platform to support **three operational modes
       "Domain": "http://minio:9000"
     }
   },
-  "DynamoCache": {
-    "Enabled": true,
+  "PortfolioStorage": {
     "ServiceUrl": "http://dynamodb-local:8000",
-    "Tables": {
-      "LocalesCache": {
-        "TableName": "portfolio-dev-cache",
-        "EnableCompression": true
-      }
-    }
+    "TableName": "portfolio-dev-data"
   },
   "Hashids": {
     "Salt": "local-dev-salt-change-in-prod"
@@ -127,15 +121,9 @@ This plan transforms the portfolio platform to support **three operational modes
       "Domain": "http://localhost:9000"
     }
   },
-  "DynamoCache": {
-    "Enabled": true,
+  "PortfolioStorage": {
     "ServiceUrl": "http://localhost:8000",
-    "Tables": {
-      "LocalesCache": {
-        "TableName": "portfolio-dev-cache",
-        "EnableCompression": false
-      }
-    }
+    "TableName": "portfolio-dev-data"
   },
   "Hashids": {
     "Salt": "local-dev-salt-please-change"
@@ -156,7 +144,6 @@ This plan transforms the portfolio platform to support **three operational modes
 
 ```csharp
 var awsRegion = builder.Configuration["Aws:Region"];
-var isDynamoDisabled = builder.Configuration.GetValue<bool>("DynamoCache:Disabled", false);
 
 // S3 Client with optional custom service URL (for MinIO)
 var s3ServiceUrl = builder.Configuration["Aws:S3:ServiceUrl"];
@@ -164,16 +151,11 @@ var s3Config = new AmazonS3Config { ServiceURL = s3ServiceUrl };
 var s3Client = new AmazonS3Client(credentials, s3Config);
 
 // DynamoDB Client with optional local endpoint
-if (!isDynamoDisabled && awsRegion != "localhost")
-{
-    var dynamoServiceUrl = builder.Configuration["DynamoCache:ServiceUrl"];
-    var dynamoConfig = new AmazonDynamoDBConfig 
-    { 
-        ServiceURL = dynamoServiceUrl ?? "http://localhost:8000"
-    };
-    var dynamoClient = new AmazonDynamoDBClient(credentials, dynamoConfig);
-    builder.Services.AddSingleton<IAmazonDynamoDB>(dynamoClient);
-}
+var dynamoConfig = new AmazonDynamoDBConfig();
+var endpoint = builder.Configuration["PortfolioStorage:ServiceUrl"];
+if (!string.IsNullOrWhiteSpace(endpoint)) dynamoConfig.ServiceURL = endpoint;
+else dynamoConfig.RegionEndpoint = Amazon.RegionEndpoint.GetBySystemName(awsRegion);
+builder.Services.AddSingleton<IAmazonDynamoDB>(new AmazonDynamoDBClient(credentials, dynamoConfig));
 ```
 
 2. **Mock GitHub Models Service for Local Dev:**
@@ -497,9 +479,8 @@ services:
       Aws__S3__BucketName: portfolio-dev
       Aws__S3__ServiceUrl: http://minio:9000
       Aws__CloudFront__Domain: http://minio:9000
-      DynamoCache__Enabled: "true"
-      DynamoCache__ServiceUrl: http://dynamodb-local:8000
-      DynamoCache__Tables__LocalesCache__TableName: portfolio-dev-cache
+      PortfolioStorage__ServiceUrl: http://dynamodb-local:8000
+      PortfolioStorage__TableName: portfolio-dev-data
       Hashids__Salt: ${HASHIDS_SALT:-local-dev-salt}
       GitHubModels__Enabled: "false"
       GitHubModels__MockResponses: "true"
@@ -588,64 +569,11 @@ minio-init:
     - portfolio-network
 ```
 
-### 4.3 Create DynamoDB Table Initialization
+### 4.3 Initialize portfolio storage
 
-**File:** `docker/init-dynamodb.sh`
-
-```bash
-#!/bin/bash
-set -e
-
-aws dynamodb create-table \
-  --endpoint-url http://dynamodb-local:8000 \
-  --table-name portfolio-dev-cache \
-  --attribute-definitions AttributeName=CacheKey,AttributeType=S \
-  --key-schema AttributeName=CacheKey,KeyType=HASH \
-  --billing-mode PAY_PER_REQUEST \
-  --region localhost 2>/dev/null || echo "Table already exists"
-
-aws dynamodb update-time-to-live \
-  --endpoint-url http://dynamodb-local:8000 \
-  --table-name portfolio-dev-cache \
-  --time-to-live-specification AttributeName=ExpiresAt,Enabled=true \
-  --region localhost 2>/dev/null || echo "TTL already configured"
-
-echo "DynamoDB initialized"
-```
-
-**Integration:** Add to Dockerfile or API initialization code:
-
-```csharp
-// In Program.cs, after services configured
-using (var scope = app.Services.CreateScope())
-{
-    var dynamoDb = scope.ServiceProvider.GetRequiredService<IAmazonDynamoDB>();
-    var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
-    
-    try
-    {
-        await dynamoDb.CreateTableAsync(new CreateTableRequest
-        {
-            TableName = "portfolio-dev-cache",
-            AttributeDefinitions = new[] 
-            {
-                new AttributeDefinition { AttributeName = "CacheKey", AttributeType = "S" }
-            },
-            KeySchema = new[] 
-            {
-                new KeySchemaElement { AttributeName = "CacheKey", KeyType = "HASH" }
-            },
-            BillingMode = "PAY_PER_REQUEST"
-        });
-        
-        logger.LogInformation("DynamoDB table created");
-    }
-    catch (ResourceInUseException)
-    {
-        logger.LogInformation("DynamoDB table already exists");
-    }
-}
-```
+Create the local portfolio table with string keys PK and SK and no TTL.
+Follow the [one-time import instructions](APIs/Portfolio.Api/DYNAMODB.md)
+after initializing PostgreSQL and before starting the API.
 
 ---
 
@@ -868,7 +796,7 @@ ASPNETCORE_ENVIRONMENT=Development
 ConnectionStrings__Postgres=Host=localhost;Port=5432;Database=portfoliodb;Username=portfolio_user;Password=portfolio_password;SslMode=Disable
 Aws__Region=localhost
 Aws__S3__ServiceUrl=http://localhost:9000
-DynamoCache__ServiceUrl=http://localhost:8000
+PortfolioStorage__ServiceUrl=http://localhost:8000
 GitHubModels__MockResponses=true
 Auth__JwtValidation=false
 ```
@@ -1147,7 +1075,7 @@ strategy:
 - [ ] Database migrations run automatically
 - [ ] Endpoints respond without Cognito (mock auth)
 - [ ] S3 uploads work with MinIO
-- [ ] DynamoDB caching works (local)
+- [ ] DynamoDB portfolio reads and writes work (local)
 - [ ] GitHub Models calls use mock service
 
 **Frontend:**
@@ -1211,9 +1139,8 @@ Aws__S3__ServiceUrl=http://minio:9000 (local) or blank (AWS)
 Aws__CloudFront__Domain=http://minio:9000 (local) or https://dc274vt0tzx97.cloudfront.net (AWS)
 
 # DynamoDB
-DynamoCache__Enabled=true
-DynamoCache__ServiceUrl=http://localhost:8000 (local) or blank (AWS)
-DynamoCache__Tables__LocalesCache__TableName=portfolio-dev-cache
+PortfolioStorage__ServiceUrl=http://localhost:8000 (local) or blank (AWS)
+PortfolioStorage__TableName=portfolio-dev-data
 
 # Cognito
 Aws__Cognito__Authority=https://cognito-idp.ca-central-1.amazonaws.com/ca-central-1_cRS3mcP7U
@@ -1277,7 +1204,7 @@ VITE_AUTH_REDIRECT_PATH=/callback
 | Issue | Cause | Workaround |
 |-------|-------|-----------|
 | MinIO CORS errors | S3/MinIO CORS headers | Update MinIO policy or use signed URLs |
-| DynamoDB table already exists | Schema conflicts | Delete volume: `docker volume rm portfolio_dynamodb_data` |
+| DynamoDB table already exists | Schema conflicts | Check PK and SK before import. Preserve existing data. |
 | API can't reach PostgreSQL | Docker network isolation | Ensure service names match in docker-compose |
 | Frontend CORS errors | API CORS config | Add `Origin: http://localhost:5173` to API CORS policy |
 | GitHubModels API timeout | Network issue or invalid token | Use mock service locally (`GitHubModels__Enabled=false`) |
