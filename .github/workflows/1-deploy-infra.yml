@@ -1,6 +1,14 @@
 name: Deploy Infrastructure (backend stack - vpc, ec2, rds, etc.)
 
 on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      cutover:
+        type: boolean
+        required: true
   workflow_dispatch:
     inputs:
       environment:
@@ -25,13 +33,17 @@ on:
     paths:
       - 'terraform/**'
 
+concurrency:
+  group: portfolio-deploy-${{ inputs.environment || 'beta' }}-${{ inputs.cutover && format('cutover-{0}-1', github.run_id) || 'standalone' }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
   id-token: write
 
 env:
   AWS_REGION: ca-central-1
-  ENVIRONMENT: ${{ github.event.inputs.environment || 'beta' }}
+  ENVIRONMENT: ${{ inputs.environment || 'beta' }}
 
 jobs:
   terraform:
@@ -40,14 +52,10 @@ jobs:
     defaults:
       run:
         working-directory: terraform
-    environment: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.environment || 'beta' }}
+    environment: ${{ inputs.environment || 'beta' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.2
-
-      - name: Debug OIDC token claims (temporary)
-        run: |
-          pwsh "$GITHUB_WORKSPACE/.github/scripts/debug-oidc.ps1"
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v5.1.1
@@ -56,32 +64,21 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           audience: sts.amazonaws.com
 
-      - name: Preset dispatch inputs when triggered by CI Role workflow
-        if: >-
-          github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Onetime Provision: AWS CI Role + GitHub Secrets & Variables'
-        run: |
-          echo "Presetting inputs from CI Role workflow"
-          echo 'POSTGRES_INPUT=Host=healthdots-postgres-20260109164746330200000002.clw2owae6kbt.ca-central-1.rds.amazonaws.com;Port=5432;Database=portfoliodb;Username=postgres;Password=TNObr~X:sZ1_-MV$sdh?4aoJj|G:;Include Error Detail=true' >> $GITHUB_ENV
-          echo 'GITHUB_INPUT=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' >> $GITHUB_ENV
+      - name: Check the existing API and destination before cutover
+        if: inputs.cutover
+        working-directory: .
+        env:
+          PROJECT_NAME: ${{ vars.PROJECT_NAME }}
+        run: python3 .github/scripts/portfolio_cutover.py preflight
 
       - name: Verify or update Secrets Manager secret values for environment
         shell: bash
         env:
-          GITHUB_EVENT_NAME: "${{ github.event_name }}"
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          POSTGRES_INPUT: ${{ inputs.postgres_connection_string }}
+          GITHUB_INPUT: ${{ inputs.github_models_api_token }}
         run: |
           set -euo pipefail
-          # Prefer explicit dispatch inputs; otherwise honor any presets written to GITHUB_ENV
-          if [ -n "${{ github.event.inputs.postgres_connection_string }}" ]; then
-            POSTGRES_INPUT="${{ github.event.inputs.postgres_connection_string }}"
-          else
-            POSTGRES_INPUT="${POSTGRES_INPUT:-}"
-          fi
-          if [ -n "${{ github.event.inputs.github_models_api_token }}" ]; then
-            GITHUB_INPUT="${{ github.event.inputs.github_models_api_token }}"
-          else
-            GITHUB_INPUT="${GITHUB_INPUT:-}"
-          fi
-
           SECRET_POSTGRES_NAME="${{ vars.PROJECT_NAME }}-${{ env.ENVIRONMENT }}-postgres-connection"
           SECRET_GITHUB_NAME="${{ vars.PROJECT_NAME }}-${{ env.ENVIRONMENT }}-github-models-token"
 
@@ -234,6 +231,7 @@ jobs:
         uses: hashicorp/setup-terraform@v2
         with:
           terraform_version: "1.14.3"
+          terraform_wrapper: false
 
       - name: Terraform init (S3 backend)
         run: |
@@ -346,6 +344,16 @@ jobs:
       - name: Terraform plan
         run: |
           terraform plan -out=plan.tfplan
+
+      - name: Reject unrelated destruction during cutover
+        if: inputs.cutover
+        run: |
+          set -eo pipefail
+          terraform show -json plan.tfplan | jq -e '
+            [.resource_changes[]? | select(.change.actions | index("delete"))
+              | select(.address != "aws_dynamodb_table.portfolio_cache" and
+                       .address != "aws_ecs_task_definition.portfolio_api")
+              | .address] | if length == 0 then true else error("Unexpected deletes: " + join(", ")) end'
 
       - name: Upload TF plan to S3
         run: |

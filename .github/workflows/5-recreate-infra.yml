@@ -21,6 +21,10 @@ on:
         required: false
         default: ''
 
+concurrency:
+  group: portfolio-deploy-${{ inputs.environment || 'beta' }}-standalone
+  cancel-in-progress: false
+
 permissions:
   contents: read
   id-token: write

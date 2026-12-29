@@ -1,6 +1,14 @@
 name: Deploy Frontend to S3 and Invalidate CloudFront
 
 on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      cutover:
+        type: boolean
+        required: true
   push:
     branches:
       - master
@@ -26,6 +34,10 @@ on:
         required: false
         type: string
 
+concurrency:
+  group: portfolio-deploy-${{ inputs.environment || 'beta' }}-${{ inputs.cutover && format('cutover-{0}-3', github.run_id) || 'standalone' }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
   actions: read
@@ -34,7 +46,7 @@ permissions:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
-    environment: "${{ github.event_name == 'push' && 'beta' || github.event.inputs.environment }}"
+    environment: "${{ inputs.environment || 'beta' }}"
     env:
       AWS_REGION: ca-central-1
       S3_BUCKET: ${{ vars.S3_BUCKET_FRONTEND }}
@@ -56,7 +68,7 @@ jobs:
           if [ "${{ github.event_name }}" = "push" ]; then
             echo "DEPLOY_ENV=beta" >> $GITHUB_ENV
           else
-            echo "DEPLOY_ENV=${{ github.event.inputs.environment }}" >> $GITHUB_ENV
+            echo "DEPLOY_ENV=${{ inputs.environment }}" >> $GITHUB_ENV
           fi
 
       - name: Optionally update environment secret
@@ -119,6 +131,7 @@ jobs:
         run: npm ci
 
       - name: Wait for backend build-and-push workflow to finish (if running)
+        if: ${{ !inputs.cutover }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -239,6 +252,7 @@ jobs:
         run: |
           aws s3 sync ./portfolio-frontend/dist s3://${S3_BUCKET} \
             --delete \
+            --exclude "cache/*" \
             --exclude "img/*" \
             --cache-control "public, max-age=31536000" \
             --exclude "index.html" && \

@@ -6,6 +6,22 @@ PostgreSQL remains required for Users and sign-in. OwnerId and CreatedBy still r
 
 The API always uses DynamoDB for portfolio data. There is no runtime provider setting. Old PORTFOLIO_STORAGE_MODE and PortfolioStorage__Mode values have no effect. Startup checks the STORE marker and stops if the import is incomplete. It does not read, compare or copy the PostgreSQL portfolio tables on restart.
 
+### GitHub Actions
+
+For an existing PostgreSQL deployment, open **Actions → One-time deployment and PostgreSQL to DynamoDB migration → Run workflow**. Select the release branch and environment. Run beta first, then staging and prod independently.
+
+Before confirming, take a PostgreSQL backup, pause any writers outside ECS and allow for API downtime. Check that RDS is running and the scheduled stop at 00:00 UTC falls outside the window. The workflow uses the same GitHub environments, OIDC roles, secrets and Terraform state as workflows 1, 2 and 3. It expects a stable API on the current ECR latest image, with its ECS scaling target configured.
+
+Type the environment name to confirm. Terraform provisions the data table and removes the old cache. The backend build publishes a commit tag without moving latest. The migration job suspends scaling, drains the service, runs both commands below with the candidate image digest and checks the task exit codes and readiness marker. It then promotes the image, restores capacity and checks the running digest before frontend deployment. Subsequent releases use the regular workflows.
+
+**Recovery**
+
+- A failed import with no marker and a confirmed stopped task restores the previous API when latest is unchanged. Check for partial imports before retrying. If PostgreSQL changed, reconcile any conflicting destination rows first.
+- If verification fails, a task's state is unknown or promotion fails, inspect the migration job and ECS logs under `/ecs/{project}-{environment}`. Check running tasks, the STORE marker and ECR latest before enabling writes. The job logs the original desired count, digest and scaling settings for recovery. A cancelled runner can also leave the service drained. Restore scaling after resolving the failure.
+- If only frontend deployment fails, rerun workflow 3. Do not repeat the import. The workflow rejects destinations with an existing marker.
+
+### Manual alternative
+
 1. Provision the portfolio data table with Terraform. Check the portfolio_data_table output and the ECS task definition. Keep the old API image available until the new image has completed the offline import. Use a dedicated data table with point-in-time recovery and no TTL.
 2. Back up PostgreSQL. Stop legacy portfolio writers, including scripts and old API tasks. Keep writes paused until the new deployment is ready. Confirm the source, destination, AWS account, region and endpoint. PortfolioStorage:ServiceUrl overrides the DynamoDB endpoint for local development.
 3. Run a standalone ECS task with the new API image, its usual connection secret and task role, and the command override ["--migrate-portfolios"]. The import verifies the copied records before writing the readiness marker. A separate ["--verify-portfolios"] task can repeat the comparison while writes remain paused. Check exit codes and logs. Neither command starts an HTTP listener.
